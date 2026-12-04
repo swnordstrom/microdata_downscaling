@@ -3,12 +3,15 @@
 # --------------------------------------------------------------------------
 # Setup
 
-# Loak packages
+# Load packages
 library(PMEDMrcpp)
 library(dplyr)
 library(tidyr)
 library(purrr)
 library(censusapi)
+
+# --- Read in wrapper functions
+source('oregon_oha/pmedm_wrapper_functions.R')
 
 # --- Read in PUMS ---
 
@@ -27,13 +30,14 @@ pums_raw = map2(
       vars = c(
         "SERIALNO", "SPORDER", "PWGTP", "PUMA",
         "SEX", "AGEP",
-        # "RACAIAN", "RACPI", "RACWHT", "RACASN", "RACNH",
-        # "RACSOR", "RACBLK", "RACNUM", 
+        "RACAIAN", "RACPI", "RACWHT", "RACASN", "RACNH",
+        "RACSOR", "RACBLK",
         "HISP", "RAC1P",
         paste0("HINS", 1:7),
         "DIS", "DEAR", "DEYE", "DOUT", "DPHY", "DREM", "DDRS",
-        "TYPEHUGQ", "MIL"
-        # "HINS1", "HINS2", "HISN3", "HISN4", "HINS5", "HINS6", "HINS7",
+        "TYPEHUGQ", "MIL",
+        # Get a memory limit error when trying all 80
+        paste0("PWGTP", 1:10)
       ),
       region = paste0("public use microdata area:", for_puma_arg),
       regionin = paste0("state:", in_state_arg)
@@ -757,7 +761,7 @@ acs_tabs = merge(
 
 
 # --------------------------------------------------------------------------
-# Running models
+# Running main models
 
 # Split our models by PUMAC
 pums_split = split(pums_mat, ~ pumac)
@@ -767,38 +771,7 @@ acs_split  = split(acs_tabs, ~ pumac)
 disb_hins_mods = map2(
   .x = pums_split,
   .y = acs_split,
-  .f = function(x, y) {
-    
-    # # # define variables
-    # total universe size
-    N = y %>% filter(!Indent) %>% distinct(state, county, .keep_all = TRUE) %>% pull(E) %>% sum()
-    # PUMS sample size
-    n = nrow(x)
-    # Number of subgeographies
-    J = y %>% distinct(state, county) %>% nrow()
-    
-    # # # Prepare response and margins of error
-    # Response
-    Y = y$E / N
-    # Error matrix
-    v = (y$M * n / (N^2)) %>%
-      Matrix::.sparseDiagonal(n = length(.)) %>% 
-      as('generalMatrix')
-    
-    # # # Prepare PUMS data
-    # Prepare X matrix
-    X = kronecker(t(as.matrix(x[, -(1:4)])), Matrix::.sparseDiagonal(n = J)) %>%
-      t() %>%
-      as('dgCMatrix')
-    # prior weights
-    q = list(x$pwgtp, y$E[y$varb %in% 'B01001_001']) |>
-      sapply(\(x) x / sum(x)) |>
-      reduce(`%o%`) |>
-      t() |>
-      matrix(ncol = 1)
-    
-    return(PMEDM_solve(X, Y, v, q, opt = list(tr_rad = 2)))
-  }
+  .f = fit_pmedm
 )
 
 # --------------------------------------------------------------------------
@@ -821,3 +794,163 @@ disb_hins_constraints |>
   filter(abs(E - pred) > M) # |> count(pumac, in_mar = abs(E - pred) <= M)
 
 # Awesome!
+
+serials_split    = map(pums_split, ~ . |> select(serialno, sporder))
+geog_names_split = acs_split |>
+  map(
+    ~ . |> 
+      distinct(state, county) |> 
+      mutate(gn = paste(state, county, sep = '_')) |> 
+      pull(gn)
+  )
+
+# Extracting allocations
+disb_hins_allocations = pmap(
+  .l = list(
+    fit_obj = disb_hins_mods,
+    serials = serials_split,
+    geog_names = geog_names_split
+  ),
+  .f = extract_allocations
+)
+
+
+# --------------------------------------------------------------------------
+# Re-aggregation for generating tables of interest
+
+# Tables:
+# - D_A11, D_A3   (disability yes/no)
+# - D4_A11, D4_A3 (no disb, 1/2+ hearing/vision/mobility/memory, indp/self-care/per.da/ssi/ltc?)
+# - D7_A11, D7_A3 (no disb, hearing/vision/mobility/mem only, two or more excl. IL/SC, IL/SC)
+# - DS_A11, DS_A3 (?)
+# - H_A3          (health insurance)
+# - H_R_A3        (health insurance by race)
+
+# Make age cut variables
+
+# A11: 
+a11_bins = c(0, 5, 15, 18, 20, 25, 30, 40, 50, 60, 65)
+# A3:
+a3_bins  = c(0, 18, 65)
+
+# 
+pums_export = merge(
+  x = pums_raw |> mutate(puma_num = as.numeric(puma)), 
+  y = pumac_puma_key |> select(state, puma, pumac),
+  by.x = c('state', 'puma_num'), by.y = c('state', 'puma')
+) |>
+  # Add in variables for export
+  mutate(
+    # Age bins
+    a11 = cut(agep, breaks = c(a11_bins, Inf), labels = a11_bins, right = FALSE),
+    a3  = cut(agep, breaks = c(a3_bins, Inf), labels = a3_bins, right = FALSE)
+  ) |>
+  # Add in disability information
+  # Need to do number of disabilities rowwise
+  rowwise() |>
+  # Number of disabilities out of: vision, hearing, ambulatory, cognitive
+  mutate(ndis_hvmc =  sum(c(deye, dear, dphy, drem) == 1, na.rm = TRUE)) |>
+  ungroup() |>
+  # Add remaining disability variables
+  mutate(
+    # Disability flag (any/no) (D)
+    disb_flag = dis == 1,
+    # Number of hearing, vision, ambulatory, cognitive difficulties (D4)
+    disb_hvmc_one = ndis_hvmc == 1,
+    disb_hvmn_two_or_more = ndis_hvmc > 1,
+    # Independent living or self care difficulty (D4)
+    # NOTE: will want to add in perm.da/ssi/ltc
+    disb_li_sc = dout == 1 | ddrs == 1,
+  ) # |>
+  # Add in health insurance variables
+  
+# Age groups differ...
+
+# --------------------------------------------------------------------------
+# For iterating over replicate weights to 
+# SCRATCH CODE
+
+peep = (1:10) |>
+  as.list() |>
+  map(
+    function(rep_no) {
+      merge(
+        pums_mat,
+        # `vr` is a temporary name for the column with variance weights
+        pums_raw |> select(serialno, sporder, vr = all_of(paste0('pwgtp', rep_no)))
+      ) |>
+        mutate(pwgtp = vr) |>
+        select(-vr) |>
+        split(~ pumac)
+    }
+  )
+
+
+# Iterate over lists to fit a model for each PUMA
+tfits = peep |>
+  map(
+    ~ map2(
+      .x = .,
+      .y = acs_split,
+      .f = fit_pmedm
+    )
+)
+
+# Now... want to use map for extracting allocations.
+
+tallos = tfits |>
+  map(
+    ~ pmap(
+      .l = list(
+        fit_obj = .,
+        serials = serials_split,
+        geog_names = geog_names_split
+      ),
+      .f = extract_allocations
+    )
+  )
+# First level: variance replicate number
+# Within each first-level: one entry per PUMAC
+
+
+# Now... want 
+pums_d_a11_split = pums_export |> 
+  select(serialno, sporder, pumac, a11, disb_flag) |> 
+  split(~ pumac)
+
+trallos = tallos |>
+  map(
+      ~ map2(
+        .x = .,
+        .y = pums_d_a11_split,
+        .f = \(x, y) merge(x = x, y = y, by = c('serialno', 'sporder'))
+      )
+  )
+
+testimates = trallos |>
+  map(
+    ~ map(
+      ., 
+      ~ . |>
+        group_by(geog, a11, disb_flag) |>
+        summarise(p = sum(p))
+    ) |>
+      list_rbind(names_to = 'pumac')
+  ) |>
+  list_rbind(names_to = 'vr')
+
+testimates |> arrange(pumac, geog, a11, disb_flag)
+# yeya, that looks cool
+
+pumac_sizes = acs_tabs |>
+  filter(varb %in% 'B01001_001') |>
+  group_by(pumac) |>
+  summarise(pumac_total = sum(E)) |>
+  ungroup()
+
+testimates |> 
+  arrange(pumac, geog, a11, disb_flag) |>
+  merge(pumac_sizes) |>
+  mutate(n = p * pumac_total)
+
+# Yeah that'll work
